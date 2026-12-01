@@ -97,6 +97,9 @@ class AppsViewModel(application: Application) : AndroidViewModel(application) {
                 // Do not show the app itself, otherwise it could be frozen by mistake
                 it.packageName != selfPackageName
 
+                        // Uninstalled leftovers are invisible; hidden apps are still there
+                        && !HPackages.isAppRemoved(it)
+
                         && ((HailData.filterUserApps && !it.isSystemApp)
                         || (HailData.filterSystemApps && it.isSystemApp))
 

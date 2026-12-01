@@ -159,7 +159,8 @@ class PagerFragment : MainFragment(), PagerAdapter.OnItemClickListener, PagerAda
     fun refresh() = updateCurrentList()
 
     private fun updateCurrentList() = (if (frozenTab) frozenList() else HailData.checkedList.filter {
-        if (query.isEmpty()) it.tagId == tag?.id
+        !HPackages.isAppRemoved(it.packageName)
+                && if (query.isEmpty()) it.tagId == tag?.id
         else ((HailData.nineKeySearch && NineKeySearch.search(
             query, it.packageName, it.name.toString()
         )) || FuzzySearch.search(it.packageName, query) || FuzzySearch.search(
@@ -386,20 +387,30 @@ class PagerFragment : MainFragment(), PagerAdapter.OnItemClickListener, PagerAda
     }
 
     /**
-     * Requests home screen shortcuts for the selected frozen apps.
-     * Unfrozen apps already have their own launcher icons; apps without
-     * a launcher activity cannot be launched from a shortcut either.
+     * Requests home screen shortcuts interactively for [candidates], one launcher
+     * confirmation dialog per app. Eligible are apps that are still installed and have a
+     * launcher activity, and that are currently frozen or temporarily unfrozen — the latter
+     * will be frozen again by [io.github.AlexIllinois2.snub.services.SwipeFreezeService] once
+     * their task is removed, so their own launcher icon is not reliably available.
+     * Permanently unfrozen apps already have their own launcher icons and are excluded.
+     * Apps whose launch shortcut is already pinned on home screens are skipped as well,
+     * so repeating "add all" only requests the icons that are missing.
      */
-    private fun createShortcuts() {
-        val apps = selectedList.filter {
-            it.applicationInfo != null && AppManager.isAppFrozen(it.packageName)
-                    && it.hasLauncherActivity()
+    private fun createShortcuts(candidates: List<AppInfo> = selectedList) {
+        viewLifecycleOwner.lifecycleScope.launch {
+            val pinnedPackages = withContext(Dispatchers.IO) { HShortcuts.pinnedLaunchPackages() }
+            val apps = candidates.filter {
+                it.packageName != BuildConfig.APPLICATION_ID && !HPackages.isAppRemoved(it.packageName)
+                        && (AppManager.isAppFrozen(it.packageName) || it.packageName in TempUnfrozenList.snapshot())
+                        && it.hasLauncherActivity() && it.packageName !in pinnedPackages
+            }
+            if (_binding == null) return@launch
+            if (apps.isEmpty()) HUI.showToast(R.string.msg_shortcuts_none)
+            else MaterialAlertDialogBuilder(activity).setTitle(R.string.action_add_pin_shortcut)
+                .setMessage(getString(R.string.msg_add_shortcuts, apps.size.toString()))
+                .setPositiveButton(android.R.string.ok) { _, _ -> requestShortcuts(apps) }
+                .setNegativeButton(android.R.string.cancel, null).show()
         }
-        if (apps.isEmpty()) HUI.showToast(R.string.msg_shortcuts_none)
-        else MaterialAlertDialogBuilder(activity).setTitle(R.string.action_add_pin_shortcut)
-            .setMessage(getString(R.string.msg_add_shortcuts, apps.size.toString()))
-            .setPositiveButton(android.R.string.ok) { _, _ -> requestShortcuts(apps) }
-            .setNegativeButton(android.R.string.cancel, null).show()
     }
 
     /**
@@ -450,40 +461,6 @@ class PagerFragment : MainFragment(), PagerAdapter.OnItemClickListener, PagerAda
             while (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) delay(pollMillis)
         }
         delay(settleMillis) // Gap before the next dialog
-    }
-
-    /**
-     * Adds home screen shortcuts for managed frozen apps that don't have one, offering
-     * interactive (per-app launcher confirmation dialogs) and silent creation.
-     * Apps without a pinned shortcut are detected on each run; silent shortcuts already
-     * on the home screen are deduplicated by the launcher via the "duplicate" extra.
-     * When some silent broadcasts are not delivered, the user is asked whether to
-     * interactively add the remaining apps instead.
-     */
-    private fun createSilentShortcuts() {
-        val apps = HailData.checkedList.filter {
-            it.packageName != BuildConfig.APPLICATION_ID && it.applicationInfo != null
-                    && AppManager.isAppFrozen(it.packageName) && it.hasLauncherActivity()
-                    && !HShortcuts.hasPinnedShortcut(it.packageName)
-        }
-        if (apps.isEmpty()) HUI.showToast(R.string.msg_shortcuts_none)
-        else MaterialAlertDialogBuilder(activity).setTitle(R.string.action_add_shortcuts_silent)
-            .setMessage(getString(R.string.msg_add_silent_shortcuts, apps.size.toString()))
-            .setPositiveButton(R.string.action_add_shortcuts_interactively) { _, _ ->
-                requestShortcuts(apps)
-            }.setNeutralButton(R.string.action_add_shortcuts_silently) { _, _ ->
-                viewLifecycleOwner.lifecycleScope.launch {
-                    val undelivered = HShortcuts.createSilentShortcuts(apps)
-                    if (undelivered.isEmpty()) HUI.showToast(
-                        getString(R.string.msg_shortcuts_created, apps.size.toString())
-                    ) else MaterialAlertDialogBuilder(activity)
-                        .setTitle(R.string.action_add_shortcuts_silent)
-                        .setMessage(getString(R.string.msg_silent_shortcuts_failed, undelivered.size.toString()))
-                        .setPositiveButton(R.string.action_add_shortcuts_interactively) { _, _ ->
-                            requestShortcuts(undelivered)
-                        }.setNegativeButton(android.R.string.cancel, null).show()
-                }
-            }.setNegativeButton(android.R.string.cancel, null).show()
     }
 
     private fun singleTagDialog() {
@@ -859,7 +836,7 @@ class PagerFragment : MainFragment(), PagerAdapter.OnItemClickListener, PagerAda
 
             R.id.action_export_current -> exportToClipboard(pagerAdapter.currentList)
             R.id.action_export_all -> exportToClipboard(HailData.checkedList)
-            R.id.action_add_shortcuts_silent -> createSilentShortcuts()
+            R.id.action_add_shortcuts_all -> createShortcuts(HailData.checkedList)
         }
         return false
     }

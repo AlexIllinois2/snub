@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.AddToHomeScreen
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -177,13 +176,6 @@ class SettingsFragment : MainFragment(), MenuProvider {
                 titleId = R.string.ask_new_apps,
                 enabled = autoManageNewApps.value,
                 icon = Icons.Outlined.HelpOutline
-            )
-            switchPreference(
-                key = HailData.AUTO_SHORTCUT_NEW_APPS,
-                defaultValue = false,
-                titleId = R.string.auto_shortcut_new_apps,
-                enabled = autoManageNewApps.value,
-                icon = Icons.AutoMirrored.Outlined.AddToHomeScreen
             )
             horizontalDivider()
             preferenceCategory(

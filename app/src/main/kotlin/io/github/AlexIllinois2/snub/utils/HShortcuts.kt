@@ -1,9 +1,11 @@
 package io.github.AlexIllinois2.snub.utils
 
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.Drawable
+import android.os.Build
 import androidx.appcompat.content.res.AppCompatResources
 import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
@@ -14,18 +16,11 @@ import io.github.AlexIllinois2.snub.R
 import io.github.AlexIllinois2.snub.app.AppInfo
 import io.github.AlexIllinois2.snub.app.HailApi
 import io.github.AlexIllinois2.snub.app.HailData
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import me.zhanghai.android.appiconloader.AppIconLoader
 
 object HShortcuts {
-    private const val TAG_HELPER = "HShortcuts-root"
-
     private val iconLoader by lazy {
         AppIconLoader(
             app.resources.getDimensionPixelSize(R.dimen.app_icon_size),
@@ -101,105 +96,88 @@ object HShortcuts {
         return requested
     }
 
-    private val silentScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val silentMutex = Mutex()
-
     /**
-     * Sends the INSTALL_SHORTCUT broadcasts for [packages] as root via [RootShortcutSender],
-     * bypassing the system-side drop for O+ targeting senders and launcher per-app permissions.
-     * @return the packages whose broadcasts were delivered; an empty list when the helper failed
-     * (reported as 0, never falling back to a broadcast that the system drops anyway).
-     */
-    private fun sendRootShortcuts(packages: List<String>): List<String>? {
-        if (packages.isEmpty()) return null
-        val apkPath = app.applicationInfo.sourceDir ?: return null
-        val command = "env CLASSPATH=$apkPath app_process /system --nice-name=snub_shortcut " +
-                RootShortcutSender::class.java.name + " " + packages.joinToString(" ")
-        val (_, output) = HShell.execute(command, true)
-        val delivered = output?.lineSequence()?.mapNotNull { line ->
-            if (line.startsWith("OK ")) line.removePrefix("OK ").trim().takeIf { it.isNotEmpty() } else null
-        }?.toList().orEmpty()
-        if (delivered.size < packages.size) HLog.i(TAG_HELPER, output ?: "no output, exit without OK lines")
-        return delivered
-    }
-
-    /**
-     * Silently creates a home screen shortcut for a newly managed app,
-     * if the corresponding option is enabled and it has no pinned shortcut yet.
-     */
-    fun autoCreateSilentShortcut(packageName: String) {
-        if (!HailData.autoShortcutNewApps || packageName == BuildConfig.APPLICATION_ID) return
-        if (hasPinnedShortcut(packageName)) return
-        silentScope.launch { createSilentShortcut(packageName) }
-    }
-
-    /**
-     * Whether a pinned shortcut has been created for the package
-     * (per-app pin shortcuts use the package name as their id).
-     * Shortcuts created via the silent broadcast are not tracked here:
-     * launchers deduplicate them via the "duplicate" extra when delivering.
-     */
-    fun hasPinnedShortcut(packageName: String): Boolean = runCatching {
-        ShortcutManagerCompat.getShortcuts(app, ShortcutManagerCompat.FLAG_MATCH_PINNED)
-            .any { it.id == packageName }
-    }.getOrDefault(false)
-
-    /**
-     * Silently creates a home screen shortcut for [packageName],
-     * preferring the root-assisted delivery via [sendRootShortcuts].
-     * Whether the launcher actually handled the broadcast is not observable.
+     * Packages of Hail's launch shortcuts currently pinned on the home screens of the current
+     * default launcher, detected through generic system interfaces only — no launcher package
+     * is hard-coded anywhere. Apps among these already have their icon on the desktop, and
+     * re-requesting their shortcuts would only duplicate it.
      *
-     * @return whether the broadcast was delivered as root, or sent as the app otherwise.
+     * The publisher-facing [ShortcutManagerCompat] view reports the union of pins from ALL
+     * launchers: it reflects unpinning (a removed icon drops its pin) but not launcher switches,
+     * so a pin left over from a previously used launcher would wrongly count as present. The
+     * precise per-launcher view is therefore read from the system shortcut service dump, where
+     * pins are grouped by launcher, and the union is only the fallback when the dump cannot be
+     * read or parsed.
+     *
+     * Must be called off the main thread.
+     *
+     * @return the target packages; empty where pinning is unsupported (below Android O).
      */
-    suspend fun createSilentShortcut(packageName: String): Boolean = withContext(Dispatchers.Default) {
-        silentMutex.withLock { createSilentShortcutLocked(packageName) }
-    }
-
-    private suspend fun createSilentShortcutLocked(packageName: String): Boolean {
-        val applicationInfo = HPackages.getApplicationInfoOrNull(packageName)
-            ?: return false // Ghost data of uninstalled apps
-        val sentViaRoot = sendRootShortcuts(listOf(packageName))
-        if (sentViaRoot != null) return packageName in sentViaRoot
-        return runCatching {
-            // Intent.ACTION_INSTALL_SHORTCUT was removed in API 36; the constant value is unchanged.
-            // Since Android 8.0 the system silently drops this broadcast from apps targeting O+,
-            // so the root-assisted path above is required on modern launchers.
-            app.sendBroadcast(Intent("android.intent.action.INSTALL_SHORTCUT").apply {
-                putExtra(
-                    Intent.EXTRA_SHORTCUT_INTENT,
-                    HailApi.getIntentForPackage(HailApi.ACTION_LAUNCH, packageName)
-                )
-                putExtra(
-                    Intent.EXTRA_SHORTCUT_NAME,
-                    applicationInfo.loadLabel(app.packageManager).toString()
-                )
-                putExtra(
-                    Intent.EXTRA_SHORTCUT_ICON,
-                    IconPack.loadIcon(packageName) ?: iconLoader.loadIcon(applicationInfo)
-                )
-                putExtra("duplicate", false) // Avoid duplicated icons where supported
-            })
-        }.isSuccess
+    fun pinnedLaunchPackages(): Set<String> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return emptySet()
+        return dumpsysPinnedPackages() ?: pinnedShortcutPackages()
     }
 
     /**
-     * Silently creates home screen shortcuts for [apps], one by one,
-     * or in a single root helper run when root is available.
-     * Launchers deduplicate already existing shortcuts via the "duplicate" extra.
-     * @return the apps whose broadcasts were not verifiably delivered,
-     * so the caller can offer interactive adding for them.
+     * Pins held by the current default launcher, parsed from the shortcut service dump.
+     * The dump groups pins under `Launcher: <pkg>` sections with `Pinned: <pkg>` lines inside
+     * `Package: <publisher>` blocks.
+     *
+     * @return the target packages, or null when the dump is unreadable (no elevated shell) or
+     * does not contain the expected structure, so that the caller can fall back to the union view.
      */
-    suspend fun createSilentShortcuts(apps: List<AppInfo>): List<AppInfo> = withContext(Dispatchers.Default) {
-        silentMutex.withLock {
-            val packages = apps.map { it.packageName }
-            val sentViaRoot = sendRootShortcuts(packages)
-            if (sentViaRoot != null) apps.filter { it.packageName !in sentViaRoot }
-            else {
-                apps.forEach { createSilentShortcutLocked(it.packageName) }
-                emptyList() // Delivery of the plain broadcast is not observable
+    internal fun dumpsysPinnedPackages(): Set<String>? {
+        val launcher = currentLauncherPackage ?: return null
+        val dump = HShell.execute("dumpsys shortcut", true).second ?: return null
+        var sectionLauncher: String? = null
+        var publisher: String? = null
+        var launcherSectionFound = false
+        val pinned = mutableSetOf<String>()
+        dump.lineSequence().forEach { line ->
+            val trimmed = line.trimStart()
+            when {
+                trimmed.startsWith("Launcher: ") -> {
+                    sectionLauncher = trimmed.removePrefix("Launcher: ").substringBefore(' ')
+                    publisher = null
+                    launcherSectionFound = launcherSectionFound || sectionLauncher == launcher
+                }
+
+                trimmed.startsWith("Package: ") ->
+                    publisher = trimmed.removePrefix("Package: ").substringBefore(' ')
+
+                trimmed.startsWith("Pinned: ") -> if (sectionLauncher == launcher && publisher == BuildConfig.APPLICATION_ID) {
+                    pinned.add(trimmed.removePrefix("Pinned: ").substringBefore(' '))
+                }
             }
         }
+        return if (launcherSectionFound) pinned else null
     }
+
+    /**
+     * Packages of Hail's own pinned launch shortcuts, queried through the publisher-facing
+     * [ShortcutManagerCompat] interface: pins are reported back to the shortcut's owner regardless
+     * of which launcher holds them, which makes this the union of all launchers' pins.
+     */
+    internal fun pinnedShortcutPackages(): Set<String> = runCatching {
+        ShortcutManagerCompat.getShortcuts(app, ShortcutManagerCompat.FLAG_MATCH_PINNED)
+            .mapNotNull { shortcut ->
+                if (shortcut.intent.action == HailApi.ACTION_LAUNCH)
+                    shortcut.intent.getStringExtra(HailData.KEY_PACKAGE) ?: shortcut.id
+                else null // Shortcuts for Hail's own actions, not for individual apps
+            }.toSet()
+    }.getOrDefault(emptySet())
+
+    /**
+     * The package of the current default home app, resolved generically through the home intent;
+     * null when no default is set (the picker itself would be resolved) or resolution fails.
+     */
+    internal val currentLauncherPackage: String?
+        get() = runCatching {
+            app.packageManager.resolveActivity(
+                Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),
+                PackageManager.MATCH_DEFAULT_ONLY
+            )?.activityInfo?.packageName?.takeUnless { it.startsWith("com.android.internal.app") }
+        }.getOrNull()
 
     fun addDynamicShortcut(packageName: String) {
         if (HailData.biometricLogin) return

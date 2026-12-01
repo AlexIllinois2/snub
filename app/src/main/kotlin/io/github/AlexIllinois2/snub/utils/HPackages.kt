@@ -78,6 +78,18 @@ object HPackages {
         getApplicationInfoOrNull(packageName)?.run { flags and ApplicationInfo.FLAG_INSTALLED != ApplicationInfo.FLAG_INSTALLED }
             ?: true
 
+    /**
+     * Whether the app is really uninstalled and should be hidden from lists:
+     * its package record is gone, or it is uninstalled with data kept.
+     * Apps frozen by the hide working mode are not uninstalled — hidden records
+     * keep a launcher-visible identity and come back with the app, so they stay listed.
+     */
+    fun isAppRemoved(info: ApplicationInfo): Boolean =
+        info.flags and ApplicationInfo.FLAG_INSTALLED == 0 && !isAppHidden(info)
+
+    fun isAppRemoved(packageName: String): Boolean =
+        getApplicationInfoOrNull(packageName)?.let(::isAppRemoved) ?: true
+
     fun isPrivilegedApp(packageName: String): Boolean = getApplicationInfoOrNull(packageName)?.let {
         (ApplicationInfo::class.java.getField("privateFlags").get(it) as Int) and 8 == 8
     } ?: false

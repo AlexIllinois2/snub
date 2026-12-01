@@ -12,7 +12,13 @@ object HShell {
     fun execute(command: String, root: Boolean): Pair<Int, String?> = runCatching {
         ProcessBuilder(if (root) "su" else "sh").redirectErrorStream(true).start().run {
             outputStream.use { it.write((if (root) "$envSetup$command" else command).toByteArray()) }
-            waitFor() to inputStream.bufferedReader().use { it.readText() }.also { destroy() }
+            // Drain the output before waiting: commands exceeding the pipe buffer (e.g. a full
+            // `dumpsys shortcut`) would otherwise deadlock on waitFor, as the child blocks on a
+            // full pipe that nothing reads until it exits.
+            val output = inputStream.bufferedReader().use { it.readText() }
+            val exitCode = waitFor()
+            destroy()
+            exitCode to output
         }
     }.getOrElse { 1 to it.stackTraceToString() }
 
