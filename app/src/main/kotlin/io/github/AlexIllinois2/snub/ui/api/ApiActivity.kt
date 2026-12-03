@@ -8,22 +8,32 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.annotation.StringRes
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Launch
 import androidx.compose.material.icons.rounded.AcUnit
 import androidx.compose.material.icons.rounded.BrightnessLow
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.dimensionResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import io.github.AlexIllinois2.snub.HailApp.Companion.app
 import io.github.AlexIllinois2.snub.R
 import io.github.AlexIllinois2.snub.app.AppInfo
@@ -33,8 +43,23 @@ import io.github.AlexIllinois2.snub.app.HailData
 import io.github.AlexIllinois2.snub.ui.theme.AppTheme
 import io.github.AlexIllinois2.snub.utils.*
 import io.github.AlexIllinois2.snub.work.HWork.setAutoFreeze
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class ApiActivity : ComponentActivity() {
+
+    /**
+     * App-level scope for launch coroutines — deliberately NOT tied to this Activity's
+     * lifecycle, because singleInstance + excludeFromRecents may cause the system to
+     * finish ApiActivity right after startActivity(). The thaw + launch must keep
+     * running regardless, so we launch on an app-wide SupervisorJob.
+     */
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         runCatching {
@@ -51,7 +76,7 @@ class ApiActivity : ComponentActivity() {
 
             Intent.ACTION_VIEW -> return handleSchema(intent.data)
 
-            HailApi.ACTION_LAUNCH -> launchApp(requirePackage, runCatching { requireTagId }.getOrNull())
+            HailApi.ACTION_LAUNCH -> return launchApp(requirePackage, runCatching { requireTagId }.getOrNull())
             HailApi.ACTION_FREEZE -> setAppFrozen(requirePackage, true)
             HailApi.ACTION_UNFREEZE -> setAppFrozen(requirePackage, false)
             HailApi.ACTION_FREEZE_TAG -> setListFrozen(
@@ -186,15 +211,102 @@ class ApiActivity : ComponentActivity() {
                 ?: throw IllegalStateException("Tag unavailable:\n$it")
         } ?: throw IllegalArgumentException("Tag must not be null")
 
-    private fun launchApp(pkg: String, tagId: Int? = null) {
-        if (tagId != null) setListFrozen(false, HailData.checkedList.filter { it.tagId == tagId })
-        if (AppManager.isAppFrozen(pkg) && AppManager.setAppFrozen(pkg, false)) {
-            app.setAutoFreezeService()
+    /**
+     * Launch [pkg], first unfreezing it (and any app in its [tagId] group) if frozen.
+     *
+     * Always shows a loading overlay floating above the launcher while the target app cold-
+     * starts, so the user sees immediate feedback instead of a dead launcher. The overlay
+     * is hosted by ApiActivity's Translucent theme — background stays transparent, letting
+     * the launcher desktop show through, with the loading spinner centered.
+     *
+     * Returns **false** (never finishes synchronously) — ApiActivity stays alive until the
+     * target app takes the foreground (detected by polling the resumed activity), so the
+     * loader can be dismissed automatically when the target app owns the screen.
+     */
+    private fun launchApp(pkg: String, tagId: Int? = null): Boolean {
+        setContent { AppTheme { LaunchLoadingOverlay(pkg) } }
+
+        appScope.launch {
+            // --- Thaw phase (only if needed) ---
+            val targetFrozen = AppManager.isAppFrozen(pkg)
+            val tagApps = tagId?.let { HailData.checkedList.filter { it.tagId == tagId } }
+            val tagNeedsThaw = tagApps != null && tagApps.any { AppManager.isAppFrozen(it.packageName) }
+            if (targetFrozen || tagNeedsThaw) {
+                withContext(Dispatchers.IO) {
+                    tagApps?.filter { AppManager.isAppFrozen(it.packageName) }?.let { apps ->
+                        if (apps.isNotEmpty()) AppManager.setListFrozen(false, *apps.toTypedArray())
+                    }
+                    if (targetFrozen) {
+                        AppManager.setAppFrozen(pkg, false)
+                        app.setAutoFreezeService()
+                    }
+                }
+            }
+
+            // --- Launch phase ---
+            val launchIntent = packageManager.getLaunchIntentForPackage(pkg)
+                ?: throw ActivityNotFoundException(getString(R.string.activity_not_found))
+            runCatching { HShortcuts.addDynamicShortcut(pkg) }
+            startActivity(launchIntent)
+
+            // --- Wait for target to own the foreground, then dismiss the loader ---
+            withContext(Dispatchers.IO) {
+                var attempts = 0
+                while (attempts < 60) { // 60 × 500ms = 30s max safety
+                    delay(500)
+                    if (HSystem.getForegroundPackageName() == pkg) break
+                    attempts++
+                }
+            }
+            withContext(Dispatchers.Main) { finish() }
         }
-        packageManager.getLaunchIntentForPackage(pkg)?.let {
-            HShortcuts.addDynamicShortcut(pkg)
-            startActivity(it)
-        } ?: throw ActivityNotFoundException(getString(R.string.activity_not_found))
+        return false
+    }
+
+    /**
+     * Floating loading overlay shown while the target app cold-starts.
+     * The outer Box has no background — it lives on ApiActivity's Translucent window,
+     * so the launcher desktop shows through, with the loading card hovering in the center.
+     */
+    @Composable
+    private fun LaunchLoadingOverlay(pkg: String) {
+        Box(Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                // Target app icon, loaded + rasterized off the main thread
+                val iconBitmap by produceState<android.graphics.Bitmap?>(
+                    initialValue = null, key1 = pkg
+                ) {
+                    value = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val drawable = HPackages.getApplicationInfoOrNull(pkg)
+                                ?.loadIcon(app.packageManager) ?: return@runCatching null
+                            val w = drawable.intrinsicWidth.coerceAtLeast(1)
+                            val h = drawable.intrinsicHeight.coerceAtLeast(1)
+                            android.graphics.Bitmap.createBitmap(
+                                w, h, android.graphics.Bitmap.Config.ARGB_8888
+                            ).also { bm ->
+                                drawable.setBounds(0, 0, w, h)
+                                drawable.draw(android.graphics.Canvas(bm))
+                            }
+                        }.getOrNull()
+                    }
+                }
+                if (iconBitmap != null) {
+                    Image(
+                        bitmap = iconBitmap!!.asImageBitmap(),
+                        contentDescription = null,
+                        modifier = Modifier.size(72.dp)
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(top = 12.dp, bottom = 12.dp))
+                }
+                CircularProgressIndicator(modifier = Modifier.size(40.dp))
+            }
+        }
     }
 
     private fun setAppFrozen(pkg: String, frozen: Boolean) = when {
