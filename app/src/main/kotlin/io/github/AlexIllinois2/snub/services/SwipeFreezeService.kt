@@ -17,6 +17,7 @@ import io.github.AlexIllinois2.snub.app.HailData
 import io.github.AlexIllinois2.snub.ui.main.MainActivity
 import io.github.AlexIllinois2.snub.utils.HPackages
 import io.github.AlexIllinois2.snub.utils.HShell
+import io.github.AlexIllinois2.snub.utils.HLog
 import io.github.AlexIllinois2.snub.utils.HTarget
 import io.github.AlexIllinois2.snub.utils.HUI
 import io.github.AlexIllinois2.snub.utils.TempUnfrozenList
@@ -45,7 +46,14 @@ class SwipeFreezeService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        startAsForeground()
+        // Android 12+ denies startForeground() while the app is in the background
+        // (root watchdog restart, START_STICKY restart on Android 14+, ...). AMS
+        // clears the startForeground promise before throwing, so stopping here is
+        // safe: no crash, and the feature resumes on the next allowed start.
+        if (!startAsForeground()) {
+            stopSelf()
+            return
+        }
         startWatchdog()
         scope.launch { pollLoop() }
     }
@@ -59,7 +67,8 @@ class SwipeFreezeService : Service() {
         super.onDestroy()
     }
 
-    private fun startAsForeground() {
+    /** @return whether the service is now in the foreground; false if the system denied it. */
+    private fun startAsForeground(): Boolean {
         createNotificationChannel()
         val notification = NotificationCompat.Builder(this, channelID)
             .setContentTitle(getString(R.string.swipe_freeze_notification_title))
@@ -69,13 +78,21 @@ class SwipeFreezeService : Service() {
                     this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
                 )
             ).build()
-        when {
-            HTarget.U -> startForeground(
-                NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
+        try {
+            when {
+                HTarget.U -> startForeground(
+                    NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
 
-            else -> startForeground(NOTIFICATION_ID, notification)
+                else -> startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (e: Exception) {
+            // ForegroundServiceStartNotAllowedException (Android 12+ background-start
+            // restriction); some ROMs also throw SecurityException/IllegalStateException.
+            HLog.w(TAG, "startForeground denied (app in background)", e)
+            return false
         }
+        return true
     }
 
     private fun createNotificationChannel() {
@@ -157,6 +174,7 @@ class SwipeFreezeService : Service() {
     }
 
     private companion object {
+        private const val TAG = "SwipeFreezeService"
         const val NOTIFICATION_ID = 101
         const val ABNORMAL_POLLS_LIMIT = 30
         const val RESEED_INTERVAL_MILLIS = 30_000L
@@ -170,6 +188,21 @@ class SwipeFreezeService : Service() {
      */
     private fun startWatchdog() {
         HShell.execute("touch '$watchdogMarker'", true)
+        // The watchdog restarts this service via `am start-foreground-service` while the
+        // app is in the background, which Android 12+ denies with
+        // ForegroundServiceStartNotAllowedException unless the app is exempt. Being on
+        // the device-idle allowlist (battery optimization off) is a documented exemption:
+        // add this app to it for the lifetime of the watchdog, but never touch an entry
+        // that already exists (the user may have set it themselves) and only ever undo
+        // one we added (tracked by the marker file, so it survives process kills).
+        if (!allowlistMarker.exists()
+            && !HShell.execute("dumpsys deviceidle whitelist", true).second.orEmpty().contains(packageName)
+        ) {
+            HShell.execute("dumpsys deviceidle whitelist +$packageName", true)
+            if (HShell.execute("dumpsys deviceidle whitelist", true).second.orEmpty().contains(packageName)) {
+                runCatching { allowlistMarker.createNewFile() }
+            }
+        }
         // `hail_[w]d` never matches this check's own command line, unlike a plain `hail_wd`.
         if (HShell.execute("pgrep -f hail_[w]d", true).second.isNullOrBlank()) HShell.spawnRoot(
             "while true; do sleep 10; " +
@@ -183,10 +216,16 @@ class SwipeFreezeService : Service() {
 
     private fun stopWatchdog() {
         HShell.execute("rm -f '$watchdogMarker'", true) // The watchdog exits when it sees this
+        if (allowlistMarker.exists() && allowlistMarker.delete()) {
+            HShell.execute("dumpsys deviceidle whitelist -$packageName", true)
+        }
     }
 
     private val watchdogMarker: String
         get() = File(filesDir, ".swipe_freeze_wd").absolutePath
+
+    private val allowlistMarker: File
+        get() = File(filesDir, ".swipe_freeze_wd_allowlist")
 }
 
 /** Matches [packageName] as a whole word, so that `com.foo` does not match `com.foobar`. */

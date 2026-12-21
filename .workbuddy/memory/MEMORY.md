@@ -7,10 +7,13 @@
 - 系统无 JAVA_HOME/ANDROID_HOME，无 Android Studio；Gradle 首次运行会自动下载发行版
 - Git Bash 调用 adb 时 `/sdcard/...` 路径会被 MSYS 转换，需写成 `//sdcard/...`
 
-## 构建环境（Linux 沙箱，/home/v/.local/project/snub）
-- JDK 21：`/home/v/.gradle/custom-jdks/jdk-21.0.12.1+1`（系统默认 Java 17 不满足 toolchain，必须显式设 JAVA_HOME）
+## 构建环境（Linux 沙箱，/home/v/.local/proj/snub）
+- 系统默认 java 即 JBR 21.0.10，满足 toolchain 21：直接 `./gradlew :app:compileDebugKotlin -q`，无需 JAVA_HOME（旧的 custom-jdks / .local/sdk 路径已不存在）
 - Android SDK：`/home/v/Android/Sdk`；`local.properties` 的 `sdk.dir` 指向它（git 忽略）
-- 编译验证命令：`JAVA_HOME=/home/v/.local/sdk/jdk-21.0.10 ./gradlew :app:compileDebugKotlin -q`
+
+## SwipeFreezeService 后台 FGS 修复（2026-12-21）
+- 崩溃：Android 16 上 watchdog 用 root `am start-foreground-service` 从后台拉活服务 → startForeground 抛 ForegroundServiceStartNotAllowedException（mAllowStartForeground false）。已确认 AOSP：拒绝时 AMS 先清 fgRequired，catch+stopSelf 安全。
+- 修复模式：startAsForeground 返回 Boolean 失败即 stopSelf；watchdog 启动前把应用加进 deviceidle 白名单（电池优化豁免=官方后台 FGS 豁免项），撤销只针对自己加的（`.swipe_freeze_wd_allowlist` 标记）。LowBatteryShutdownService 同样处理。
 
 ## 签名
 - 本机无 `signing.properties`（仅有 .sample），release 按项目脚本回退 debug 签名（CN=Android Debug）；如需正式签名需用户提供 keystore 并写入 signing.properties

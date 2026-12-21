@@ -62,11 +62,15 @@ android {
         includeInBundle = false
     }
 }
+// CI 发布用带版本号的 APK 文件名；本地构建保留 AGP 默认名（app-debug.apk / app-release.apk）
+val versionedApkName = providers.environmentVariable("GITHUB_ACTIONS").orNull == "true"
 androidComponents {
     onVariants { variant ->
-        variant.outputs.forEach {
-            if (it is com.android.build.api.variant.impl.VariantOutputImpl)
-                it.outputFileName = "Snub-v${it.versionName.get()}.apk"
+        if (versionedApkName) {
+            variant.outputs.forEach {
+                if (it is com.android.build.api.variant.impl.VariantOutputImpl)
+                    it.outputFileName = "Snub-v${it.versionName.get()}.apk"
+            }
         }
     }
 }

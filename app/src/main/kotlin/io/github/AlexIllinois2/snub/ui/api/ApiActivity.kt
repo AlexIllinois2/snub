@@ -43,6 +43,7 @@ import io.github.AlexIllinois2.snub.app.HailData
 import io.github.AlexIllinois2.snub.ui.theme.AppTheme
 import io.github.AlexIllinois2.snub.utils.*
 import io.github.AlexIllinois2.snub.work.HWork.setAutoFreeze
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -227,38 +228,51 @@ class ApiActivity : ComponentActivity() {
         setContent { AppTheme { LaunchLoadingOverlay(pkg) } }
 
         appScope.launch {
-            // --- Thaw phase (only if needed) ---
-            val targetFrozen = AppManager.isAppFrozen(pkg)
-            val tagApps = tagId?.let { HailData.checkedList.filter { it.tagId == tagId } }
-            val tagNeedsThaw = tagApps != null && tagApps.any { AppManager.isAppFrozen(it.packageName) }
-            if (targetFrozen || tagNeedsThaw) {
+            val result = runCatching {
+                // --- Thaw phase (only if needed) ---
+                val targetFrozen = AppManager.isAppFrozen(pkg)
+                val tagApps = tagId?.let { HailData.checkedList.filter { it.tagId == tagId } }
+                val tagNeedsThaw =
+                    tagApps != null && tagApps.any { AppManager.isAppFrozen(it.packageName) }
+                if (targetFrozen || tagNeedsThaw) {
+                    withContext(Dispatchers.IO) {
+                        tagApps?.filter { AppManager.isAppFrozen(it.packageName) }?.let { apps ->
+                            if (apps.isNotEmpty()) AppManager.setListFrozen(false, *apps.toTypedArray())
+                        }
+                        if (targetFrozen) {
+                            AppManager.setAppFrozen(pkg, false)
+                            app.setAutoFreezeService()
+                        }
+                    }
+                }
+
+                // --- Launch phase ---
+                val launchIntent = packageManager.getLaunchIntentForPackage(pkg)
+                    ?: throw ActivityNotFoundException(getString(R.string.activity_not_found))
+                runCatching { HShortcuts.addDynamicShortcut(pkg) }
+                // Activity.startActivity() is a UI/AMS call: it must run on the main thread.
+                // Calling it from Dispatchers.Default can fail with a binder
+                // DeadObjectException on some ROMs and crash the whole process.
+                withContext(Dispatchers.Main) { startActivity(launchIntent) }
+
+                // --- Wait for target to own the foreground, then dismiss the loader ---
                 withContext(Dispatchers.IO) {
-                    tagApps?.filter { AppManager.isAppFrozen(it.packageName) }?.let { apps ->
-                        if (apps.isNotEmpty()) AppManager.setListFrozen(false, *apps.toTypedArray())
-                    }
-                    if (targetFrozen) {
-                        AppManager.setAppFrozen(pkg, false)
-                        app.setAutoFreezeService()
+                    var attempts = 0
+                    while (attempts < 60) { // 60 × 500ms = 30s max safety
+                        delay(500)
+                        if (HSystem.getForegroundPackageName() == pkg) break
+                        attempts++
                     }
                 }
+                withContext(Dispatchers.Main) { finish() }
             }
-
-            // --- Launch phase ---
-            val launchIntent = packageManager.getLaunchIntentForPackage(pkg)
-                ?: throw ActivityNotFoundException(getString(R.string.activity_not_found))
-            runCatching { HShortcuts.addDynamicShortcut(pkg) }
-            startActivity(launchIntent)
-
-            // --- Wait for target to own the foreground, then dismiss the loader ---
-            withContext(Dispatchers.IO) {
-                var attempts = 0
-                while (attempts < 60) { // 60 × 500ms = 30s max safety
-                    delay(500)
-                    if (HSystem.getForegroundPackageName() == pkg) break
-                    attempts++
+            result.exceptionOrNull()?.let { t ->
+                if (t is CancellationException) throw t
+                withContext(Dispatchers.Main) {
+                    // The system may have already finished this singleInstance activity.
+                    if (!isFinishing && !isDestroyed) setErrorDialog(t)
                 }
             }
-            withContext(Dispatchers.Main) { finish() }
         }
         return false
     }

@@ -19,6 +19,7 @@ import io.github.AlexIllinois2.snub.app.HailData
 import io.github.AlexIllinois2.snub.ui.main.MainActivity
 import io.github.AlexIllinois2.snub.utils.HShell
 import io.github.AlexIllinois2.snub.utils.HUI
+import io.github.AlexIllinois2.snub.utils.HLog
 import io.github.AlexIllinois2.snub.utils.HTarget
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -53,8 +54,14 @@ class LowBatteryShutdownService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        createNotificationChannels()
-        startAsForeground()
+        // Android 12+ denies startForeground() while the app is in the background
+        // (e.g. a START_STICKY restart on Android 14+). AMS clears the startForeground
+        // promise before throwing, so stopping here is safe and no crash occurs; the
+        // feature resumes on the next start from the app's safe wrapper.
+        if (!startAsForeground()) {
+            stopSelf()
+            return
+        }
         ContextCompat.registerReceiver(
             this, batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED), ContextCompat.RECEIVER_NOT_EXPORTED
         )
@@ -137,7 +144,8 @@ class LowBatteryShutdownService : Service() {
         )
     }
 
-    private fun startAsForeground() {
+    private fun startAsForeground(): Boolean {
+        createNotificationChannels()
         val notification = NotificationCompat.Builder(this, channelID)
             .setContentTitle(getString(R.string.low_battery_notification_title))
             .setSmallIcon(R.drawable.ic_round_power)
@@ -146,13 +154,19 @@ class LowBatteryShutdownService : Service() {
                     this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
                 )
             ).build()
-        when {
-            HTarget.U -> startForeground(
-                NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
+        try {
+            when {
+                HTarget.U -> startForeground(
+                    NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
 
-            else -> startForeground(NOTIFICATION_ID, notification)
+                else -> startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (e: Exception) {
+            HLog.w(TAG, "startForeground denied (app in background)", e)
+            return false
         }
+        return true
     }
 
     private fun createNotificationChannels() {
@@ -169,6 +183,7 @@ class LowBatteryShutdownService : Service() {
     }
 
     private companion object {
+        private const val TAG = "LowBatteryShutdownService"
         const val NOTIFICATION_ID = 102
         const val ALERT_NOTIFICATION_ID = 103
         val ACTION_CANCEL = "${BuildConfig.APPLICATION_ID}.action.CANCEL_LOW_BATTERY_SHUTDOWN"
